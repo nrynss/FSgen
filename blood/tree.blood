@@ -1,0 +1,167 @@
+/// Walking a directory and drawing it as a tree.
+namespace fsgen.tree
+
+/// Tree text is written to the output file in blocks of about this size.
+const BUFFER_BYTES: u64 = 64 * 1024
+
+/// Which entries to leave out. A skipped directory hides everything below it.
+@derive(Eq, Show)
+pub struct Filter {
+    pub skip_dirs: Vec<str> = [],
+    pub skip_files: Vec<str> = [],
+    pub hide_files: bool = false,
+}
+
+priv fn is_dir(entry: std.sys.DirEntry) -> bool {
+    entry.kind == .Dir
+}
+
+priv fn keeps(filter: Filter, entry: std.sys.DirEntry) -> bool {
+    if is_dir(entry) {
+        !filter.skip_dirs.contains(entry.name)
+    } else {
+        !filter.hide_files && !filter.skip_files.contains(entry.name)
+    }
+}
+
+/// Writes the tree below `root` to `file`, starting with the name of `root` itself.
+pub fn write_tree(root: str, filter: Filter, file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(BUFFER_BYTES + 4096)
+    let prefix = std.bytes.Bytes.new()
+    out.push_str(root_name(root))
+    out.push_byte('\n')
+    write_dir(root, filter, mut prefix, mut out, file)?
+    std.sys.Fs.write_all(file, out)?
+}
+
+/// Directories come first, then everything else, each in byte order. A symbolic link counts as a
+/// file, so the walk never follows one.
+priv fn write_dir(
+    dir: str,
+    filter: Filter,
+    mut prefix: std.bytes.Bytes,
+    mut out: std.bytes.Bytes,
+    file: std.os.Fd,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => {
+            out.push_bytes(prefix)
+            out.push_str("├── Error reading directory: ${reason(kind)}\n")
+            return
+        },
+    }
+    entries.sort_by { a, b =>
+        if is_dir(a) == is_dir(b) {
+            a.name.cmp(b.name)
+        } else if is_dir(a) {
+            Ordering.Less
+        } else {
+            Ordering.Greater
+        }
+    }
+    for i in 0..entries.len() {
+        if !keeps(filter, entries[i]) { continue }
+        // The last entry is the last one on disk, even when the filter hides it.
+        let last = i + 1 == entries.len()
+        out.push_bytes(prefix)
+        out.push_str(if last { "└── " } else { "├── " })
+        out.push_str(entries[i].name)
+        out.push_byte('\n')
+        if out.len() >= BUFFER_BYTES {
+            std.sys.Fs.write_all(file, out)?
+            out.clear()
+        }
+        if is_dir(entries[i]) {
+            let parent_len = prefix.len()
+            prefix.push_str(if last { "    " } else { "│   " })
+            write_dir(std.path.join(dir, entries[i].name), filter, mut prefix, mut out, file)?
+            prefix.truncate(parent_len)
+        }
+    }
+}
+
+/// The last component of `root`, or `.` when it has none, as in `.`, `..` and `/`.
+priv fn root_name(root: str) -> str {
+    let end = root.len()
+    while end > 0 {
+        if root.byte(end - 1) == '/' {
+            end -= 1
+        } else if end > 1 && root.byte(end - 1) == '.' && root.byte(end - 2) == '/' {
+            end -= 2
+        } else {
+            break
+        }
+    }
+    std.path.file_name(root[0..end]) ?? "."
+}
+
+/// The operating system's wording for `kind`, with its error number.
+pub fn reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Other { code } => "Input or output failed (os error $code)",
+        _ => "Input or output failed ($kind)",
+    }
+}
+
+priv fn tree_of(root: str, filter: Filter) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    {
+        let file = std.sys.Fs.open("/tree.txt", .Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        write_tree(root, filter, file)?
+    }
+    std.sys.Fs.read_text("/tree.txt")?
+}
+
+priv fn add_files(paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in paths {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.write_text(path, "")?
+    }
+}
+
+test "draws directories first in byte order" {
+    provide { std.sys.MemFs } {
+        add_files(["/top/b.txt", "/top/A.txt", "/top/z/one", "/top/z/two", "/top/m/deep/leaf"])?
+        assert tree_of("/top", Filter {})? == """
+            top
+            ├── m
+            │   └── deep
+            │       └── leaf
+            ├── z
+            │   ├── one
+            │   └── two
+            ├── A.txt
+            └── b.txt
+
+            """
+    }
+}
+
+test "filters directories and files" {
+    provide { std.sys.MemFs } {
+        add_files(["/top/a", "/top/b", "/top/skip/hidden", "/top/keep/a"])?
+        let filter = Filter { skip_dirs: ["skip"], skip_files: ["a"] }
+        assert tree_of("/top", filter)? == "top\n├── keep\n└── b\n"
+        assert tree_of("/top", Filter { hide_files: true })? == "top\n├── keep\n├── skip\n"
+    }
+}
+
+test "reports a directory it cannot read" {
+    provide { std.sys.MemFs } {
+        let want = "dir\n├── Error reading directory: No such file or directory (os error 2)\n"
+        assert tree_of("/no/dir", Filter {})? == want
+    }
+}
+
+test "names the root" {
+    assert root_name("a/b") == "b"
+    assert root_name("a/b/") == "b"
+    assert root_name("a/b/.") == "b"
+    assert root_name(".") == "."
+    assert root_name("a/..") == "."
+    assert root_name("/") == "."
+}

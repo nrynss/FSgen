@@ -1,0 +1,56 @@
+/// Writes a directory tree as text, with directories and files you can skip.
+namespace fsgen
+
+/// The program entry: parse the arguments, write the tree, and report any failure.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let config = args.parse(std.os.args())?
+        run(config)?
+        std.sys.Stdio.write_out("Directory structure has been written to '${config.output_file}'\n")?
+        0
+    } catch {
+        args.UsageError { message } => {
+            std.sys.Stdio.eprintln(message)
+            std.sys.Stdio.eprintln(args.USAGE)
+            1
+        },
+        Failed { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        },
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+/// Why no tree was written, as a message for the user.
+@derive(Eq, Show)
+pub struct Failed {
+    pub message: str,
+}
+
+/// Writes the tree that `config` describes. The output file is created before the walk, so it is
+/// listed when it is inside the input directory.
+pub fn run(config: args.Config) needs { std.sys.Fs } fails { Failed } {
+    if !is_dir(config.input_dir) {
+        fail Failed { message: "Error: '${config.input_dir}' is not a valid directory" }
+    }
+    let file = std.sys.Fs.open(config.output_file, .Truncate) catch {
+        std.sys.IoError { kind, .. } => fail Failed {
+            message: "Error creating output file '${config.output_file}': ${tree.reason(kind)}",
+        },
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    tree.write_tree(config.input_dir, config.filter, file) catch {
+        std.sys.IoError { kind, .. } => fail Failed {
+            message: "Error writing output file '${config.output_file}': ${tree.reason(kind)}",
+        },
+    }
+}
+
+/// Whether `path` is a directory, or a symbolic link to one.
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    stat.kind == .Dir
+}

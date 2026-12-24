@@ -1,0 +1,83 @@
+/// Command-line parsing.
+namespace fsgen.args
+
+/// The help text printed after a bad argument.
+pub const USAGE: str = """
+    Usage: fsgen [-i <input_directory>] [-s <skip_dir1> <skip_dir2> ...] [-f <skip_file1> <skip_file2> ...] [-o <output_file>] [--no-files]
+      -i         Specify input directory (default: current directory)
+      -s         Specify directories to skip (can be multiple)
+      -f         Specify files to skip (can be multiple)
+      -o         Specify output file (default: output.txt)
+      --no-files Hide all files (only show directories)
+    """
+
+pub struct Config {
+    pub input_dir: str = ".",
+    pub output_file: str = "output.txt",
+    pub filter: fsgen.tree.Filter = fsgen.tree.Filter {},
+}
+
+/// An argument the program does not accept.
+@derive(Eq, Show)
+pub struct UsageError {
+    pub message: str,
+}
+
+/// Parses the arguments after the program name.
+pub fn parse(args: Vec<str>) -> Config fails { UsageError } {
+    let config = Config {}
+    let at: u64 = 0
+    while at < args.len() {
+        let flag = args[at]
+        at += 1
+        if flag == "-i" {
+            config.input_dir = value(args, mut at, flag)?
+        } else if flag == "-o" {
+            config.output_file = value(args, mut at, flag)?
+        } else if flag == "-s" {
+            push_names(args, mut at, mut config.filter.skip_dirs)
+        } else if flag == "-f" {
+            push_names(args, mut at, mut config.filter.skip_files)
+        } else if flag == "--no-files" {
+            config.filter.hide_files = true
+        } else {
+            fail UsageError { message: "Unknown argument: $flag" }
+        }
+    }
+    config
+}
+
+/// The argument after `flag`, whatever it looks like.
+priv fn value(args: Vec<str>, mut at: u64, flag: str) -> str fails { UsageError } {
+    if at == args.len() { fail UsageError { message: "Missing argument for $flag flag" } }
+    at += 1
+    args[at - 1].clone()
+}
+
+/// Moves `at` past every argument up to the next flag, adding each one to `names`.
+priv fn push_names(args: Vec<str>, mut at: u64, mut names: Vec<str>) {
+    while at < args.len() && !args[at].starts_with("-") {
+        names.push(args[at].clone())
+        at += 1
+    }
+}
+
+test "defaults to the current directory" {
+    let config = parse([])?
+    assert config.input_dir == "."
+    assert config.output_file == "output.txt"
+    assert config.filter == fsgen.tree.Filter {}
+}
+
+test "skip lists run to the next flag and add up" {
+    let config = parse("-s a b -i src -f c --no-files -s d -o out".split(" "))?
+    assert config.filter == fsgen.tree.Filter { skip_dirs: ["a", "b", "d"], skip_files: ["c"], hide_files: true }
+    assert config.input_dir == "src"
+    assert config.output_file == "out"
+}
+
+test "reports bad arguments" {
+    assert (try parse(["-i"])).err() == .Some(UsageError { message: "Missing argument for -i flag" })
+    assert (try parse(["-o"])).err() == .Some(UsageError { message: "Missing argument for -o flag" })
+    assert (try parse(["stray"])).err() == .Some(UsageError { message: "Unknown argument: stray" })
+}
