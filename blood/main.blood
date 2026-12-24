@@ -5,7 +5,7 @@ namespace fsgen
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     try {
         let config = args.parse(std.os.args())?
-        run(config)?
+        provide { std.tasks.PoolTasks } { run(config)? }
         std.sys.Stdio.write_out("Directory structure has been written to '${config.output_file}'\n")?
         0
     } catch {
@@ -30,7 +30,7 @@ pub struct Failed {
 
 /// Writes the tree that `config` describes. The output file is created before the walk, so it is
 /// listed when it is inside the input directory.
-pub fn run(config: args.Config) needs { std.sys.Fs } fails { Failed } {
+pub fn run(config: args.Config) needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
     if !is_dir(config.input_dir) {
         fail Failed { message: "Error: '${config.input_dir}' is not a valid directory" }
     }
@@ -40,7 +40,7 @@ pub fn run(config: args.Config) needs { std.sys.Fs } fails { Failed } {
         },
     }
     defer std.sys.Fs.close_quiet(move file)
-    tree.write_tree(config.input_dir, config.filter, file) catch {
+    tree.write_tree(config.input_dir, config.filter, config.threads, file) catch {
         std.sys.IoError { kind, .. } => fail Failed {
             message: "Error writing output file '${config.output_file}': ${tree.reason(kind)}",
         },

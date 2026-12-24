@@ -47,7 +47,7 @@ fn run(config: &Config) -> Result<(), String> {
     let file = File::create(&config.output_file)
         .map_err(|error| format!("Error creating output file '{output}': {error}"))?;
     let mut out = BufWriter::with_capacity(BUFFER_BYTES, file);
-    tree::write_tree(&config.input_dir, &config.filter, &mut out)
+    tree::write_tree(&config.input_dir, &config.filter, config.threads, &mut out)
         .and_then(|()| out.flush())
         .map_err(|error| format!("Error writing output file '{output}': {error}"))
 }

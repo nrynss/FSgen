@@ -3,11 +3,12 @@ namespace fsgen.args
 
 /// The help text printed after a bad argument.
 pub const USAGE: str = """
-    Usage: fsgen [-i <input_directory>] [-s <skip_dir1> <skip_dir2> ...] [-f <skip_file1> <skip_file2> ...] [-o <output_file>] [--no-files]
+    Usage: fsgen [-i <input_directory>] [-s <skip_dir1> <skip_dir2> ...] [-f <skip_file1> <skip_file2> ...] [-o <output_file>] [-j <threads>] [--no-files]
       -i         Specify input directory (default: current directory)
       -s         Specify directories to skip (can be multiple)
       -f         Specify files to skip (can be multiple)
       -o         Specify output file (default: output.txt)
+      -j         Specify how many folders to read at once, 1 to 256 (default: 1)
       --no-files Hide all files (only show directories)
     """
 
@@ -15,6 +16,7 @@ pub struct Config {
     pub input_dir: str = ".",
     pub output_file: str = "output.txt",
     pub filter: fsgen.tree.Filter = fsgen.tree.Filter {},
+    pub threads: u64 = 1,
 }
 
 /// An argument the program does not accept.
@@ -38,6 +40,8 @@ pub fn parse(args: Vec<str>) -> Config fails { UsageError } {
             push_names(args, mut at, mut config.filter.skip_dirs)
         } else if flag == "-f" {
             push_names(args, mut at, mut config.filter.skip_files)
+        } else if flag == "-j" {
+            config.threads = threads(value(args, mut at, flag)?)?
         } else if flag == "--no-files" {
             config.filter.hide_files = true
         } else {
@@ -54,6 +58,12 @@ priv fn value(args: Vec<str>, mut at: u64, flag: str) -> str fails { UsageError 
     args[at - 1].clone()
 }
 
+priv fn threads(arg: str) -> u64 fails { UsageError } {
+    let count = std.num.parse_u64(arg) ?? 0
+    if count < 1 || count > 256 { fail UsageError { message: "Invalid thread count: $arg" } }
+    count
+}
+
 /// Moves `at` past every argument up to the next flag, adding each one to `names`.
 priv fn push_names(args: Vec<str>, mut at: u64, mut names: Vec<str>) {
     while at < args.len() && !args[at].starts_with("-") {
@@ -67,17 +77,23 @@ test "defaults to the current directory" {
     assert config.input_dir == "."
     assert config.output_file == "output.txt"
     assert config.filter == fsgen.tree.Filter {}
+    assert config.threads == 1
 }
 
 test "skip lists run to the next flag and add up" {
-    let config = parse("-s a b -i src -f c --no-files -s d -o out".split(" "))?
+    let config = parse("-s a b -i src -f c --no-files -s d -j 4 -o out".split(" "))?
     assert config.filter == fsgen.tree.Filter { skip_dirs: ["a", "b", "d"], skip_files: ["c"], hide_files: true }
     assert config.input_dir == "src"
     assert config.output_file == "out"
+    assert config.threads == 4
 }
 
 test "reports bad arguments" {
     assert (try parse(["-i"])).err() == .Some(UsageError { message: "Missing argument for -i flag" })
     assert (try parse(["-o"])).err() == .Some(UsageError { message: "Missing argument for -o flag" })
+    assert (try parse(["-j"])).err() == .Some(UsageError { message: "Missing argument for -j flag" })
+    for count in ["0", "257", "-1", "four"] {
+        assert (try parse(["-j", count.clone()])).err() == .Some(UsageError { message: "Invalid thread count: $count" })
+    }
     assert (try parse(["stray"])).err() == .Some(UsageError { message: "Unknown argument: stray" })
 }

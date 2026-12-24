@@ -4,6 +4,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::vec;
+
+use rayon::prelude::*;
 
 /// Which entries to leave out. A skipped directory hides everything below it.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -28,20 +31,67 @@ struct Entry {
     is_dir: bool,
 }
 
+/// What one directory holds, in the order it is drawn, or why it could not be read.
+type Listing = io::Result<Vec<Entry>>;
+
+/// Listings read before drawing: one queue per level of the tree, in the order they are drawn.
+type Ahead = Vec<vec::IntoIter<Listing>>;
+
 /// Writes the tree below `root`, starting with the name of `root` itself.
-pub fn write_tree(root: &Path, filter: &Filter, out: &mut impl Write) -> io::Result<()> {
+///
+/// With one thread, each directory is read when it is drawn. With more, all of them are read first.
+pub fn write_tree(
+    root: &Path,
+    filter: &Filter,
+    threads: usize,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let mut ahead = if threads > 1 {
+        read_ahead(root, filter, threads)?
+    } else {
+        Ahead::new()
+    };
     let name = root.file_name().and_then(|name| name.to_str());
     writeln!(out, "{}", name.unwrap_or("."))?;
-    write_dir(root, filter, &mut String::new(), out)
+    write_dir(root, filter, &mut ahead, 0, &mut String::new(), out)
+}
+
+/// Reads every directory that will be drawn, one level at a time, sharing each level between
+/// `threads` threads.
+fn read_ahead(root: &Path, filter: &Filter, threads: usize) -> io::Result<Ahead> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(io::Error::other)?;
+    let mut ahead = Ahead::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while !dirs.is_empty() {
+        let level: Vec<Listing> =
+            pool.install(|| dirs.par_iter().map(|dir| sorted_entries(dir)).collect());
+        let mut next = Vec::new();
+        for (dir, listing) in dirs.iter().zip(&level) {
+            for entry in listing.iter().flatten() {
+                if entry.is_dir && filter.keeps(entry) {
+                    next.push(dir.join(&entry.name));
+                }
+            }
+        }
+        ahead.push(level.into_iter());
+        dirs = next;
+    }
+    Ok(ahead)
 }
 
 fn write_dir(
     dir: &Path,
     filter: &Filter,
+    ahead: &mut Ahead,
+    depth: usize,
     prefix: &mut String,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    let entries = match sorted_entries(dir) {
+    let read = ahead.get_mut(depth).and_then(Iterator::next);
+    let entries = match read.unwrap_or_else(|| sorted_entries(dir)) {
         Ok(entries) => entries,
         Err(error) => return writeln!(out, "{prefix}├── Error reading directory: {error}"),
     };
@@ -59,7 +109,14 @@ fn write_dir(
         if entry.is_dir {
             let parent_len = prefix.len();
             prefix.push_str(indent);
-            write_dir(&dir.join(&entry.name), filter, prefix, out)?;
+            write_dir(
+                &dir.join(&entry.name),
+                filter,
+                ahead,
+                depth + 1,
+                prefix,
+                out,
+            )?;
             prefix.truncate(parent_len);
         }
     }
@@ -68,7 +125,7 @@ fn write_dir(
 
 /// The entries of `dir`: directories first, then everything else, each in byte order.
 /// A symbolic link counts as a file, so the walk never follows one.
-fn sorted_entries(dir: &Path) -> io::Result<Vec<Entry>> {
+fn sorted_entries(dir: &Path) -> Listing {
     let mut entries: Vec<Entry> = fs::read_dir(dir)?
         .flatten()
         .map(|entry| Entry {
@@ -84,6 +141,17 @@ fn sorted_entries(dir: &Path) -> io::Result<Vec<Entry>> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// The tree as text, which must be the same with one thread and with several.
+    fn tree_of(root: &Path, filter: &Filter) -> String {
+        let [one, four] = [1, 4].map(|threads| {
+            let mut out = Vec::new();
+            write_tree(root, filter, threads, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        });
+        assert_eq!(one, four);
+        one
+    }
 
     /// A directory under the system temp folder that is removed when dropped.
     struct TempDir(PathBuf);
@@ -103,9 +171,7 @@ mod tests {
 
         /// The tree without its first line, which is the temp folder's own name.
         fn tree(&self, filter: &Filter) -> String {
-            let mut out = Vec::new();
-            write_tree(&self.0, filter, &mut out).unwrap();
-            let text = String::from_utf8(out).unwrap();
+            let text = tree_of(&self.0, filter);
             text.split_once('\n').unwrap().1.to_owned()
         }
     }
@@ -151,10 +217,8 @@ mod tests {
     fn reports_a_directory_it_cannot_read() {
         let missing = Path::new("/no/such/dir");
         let error = fs::read_dir(missing).unwrap_err(); // The wording depends on the system.
-        let mut out = Vec::new();
-        write_tree(missing, &Filter::default(), &mut out).unwrap();
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            tree_of(missing, &Filter::default()),
             format!("dir\n├── Error reading directory: {error}\n")
         );
     }

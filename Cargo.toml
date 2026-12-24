@@ -8,6 +8,7 @@ description = "A file system directory structure generator"
 license = "Apache-2.0"
 
 [dependencies]
+rayon = "1"
 
 [lints.rust]
 unsafe_code = "forbid"
