@@ -1,8 +1,21 @@
 [package]
 name = "fsgen"
-version = "0.1.0"
-edition = "2021"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
 authors = ["Narayan SS <rocknarayan@gmail.com>"]
 description = "A file system directory structure generator"
+license = "Apache-2.0"
 
 [dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
